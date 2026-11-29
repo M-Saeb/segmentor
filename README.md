@@ -2,7 +2,9 @@
 
 **A Tool for Analyzing Point Cloud Data Using Vision Language Models**
 
-Segmentor is a point cloud analysis tool that segments, clusters, and identifies surfaces and objects in large LiDAR scans of real-world sites, such as indoor parking garages or outdoor parking lots. It combines classical geometric algorithms (RANSAC and DBSCAN) with open-weight Vision Language Models (VLMs). It needs no task-specific training data and no model retraining.
+Segmentor is a point cloud analysis tool that identifies objects in scanned areas using a hybrid method that combines open-weight Vision Language Models (VLMs) with classical geometric algorithms (RANSAC and DBSCAN). It needs no task-specific training data and no model retraining.
+
+![segmentor_overview](media/segmentor_overview.png)
 
 ---
 
@@ -38,7 +40,7 @@ why a model gave a particular output.
 
 VLMs are pre-trained on large amounts of real-world images and are already good
 at identifying objects in 2D pictures. Segmentor uses this to identify objects
-in 3D data:
+in 3D data in the following flow:
 
 1. It uses **RANSAC** to find structural surfaces (ground, walls, ceilings).
 2. It uses **DBSCAN** to group the remaining points into object clusters.
@@ -58,12 +60,10 @@ file that contains named, categorized surfaces and objects.
 - **A training-free hybrid pipeline** that combines classical segmentation
   algorithms with VLMs to identify objects and surfaces in large raw point
   clouds.
-- **Multi-angle 2D projection** (the *Rich Media Tools*), which turns 3D
-  clusters into orbit images so a standard VLM can reason about their geometry
-  without native 3D support.
+- **Multi-angle 2D projection** (the *[Rich Media Tools](modules/models/rich_media_tools.py)*), which turns 3D clusters into orbit images so a standard VLM can reason about their geometry without native 3D support.
 - **The Ball Neighborhood Surface Algorithm (BNSA)**, a custom greedy
   point-cloud-to-mesh algorithm that builds watertight meshes for both surfaces
-  and complex objects. Its complexity can be controlled.
+  and complex objects. Its complexity can be controlled ([source code](modules/models/mesh_tools/ball_neighbourhood_mesh_v2.py)).
 - **An evaluation methodology** for real-world indoor and outdoor scans. It
   identifies the factors that affect accuracy: VLM size, hardware, environment
   type, number of images, and whether RGB color is available.
@@ -78,31 +78,24 @@ Segmentor is built as four sequential stages. Each stage reads the previous
 stage's output file and writes a new one, so you can inspect every
 intermediate result and re-run a stage with different parameters.
 
-```mermaid
-flowchart LR
-    A[(Raw .las)] --> S1[Stage 1<br/>Pre-processing]
-    S1 -->|1_pre_processing.las<br/>1_pre_processing_index.json| S2[Stage 2<br/>Segmentation]
-    S2 -->|2_pipeline.las| S3[Stage 3<br/>Clustering &<br/>Identification]
-    S3 -->|3_post_process.las<br/>per-cluster data.yml| S4[Stage 4<br/>Exportation]
-    S4 --> B[(citygml.city.json)]
-```
+![dataflow_overview](media/data_flow_overview.png)
+
 
 | Stage | Purpose | Key techniques | Output |
 |---|---|---|---|
-| **1. Pre-processing** | Turns a heavy, noisy raw scan into a compact, ordered form | Statistical outlier removal, voxel downsampling, sorting into spatial chunks with a KD tree | `1_pre_processing.las`, `1_pre_processing_index.json` |
-| **2. Segmentation** | Classifies structural points chunk by chunk | Iterative RANSAC plane fitting with per-class rules (Z-histogram position, plane orientation, position relative to other planes) | `2_pipeline.las` (with `Classification`) |
-| **3. Clustering & Identification** | Groups object points and identifies each group | DBSCAN clustering, multi-view rendering of the original full-resolution points, VLM query with JSON validation and up to 3 retries | `3_post_process.las` (with `Clustering`), a `data.yml` per cluster in `vlm_object_traces/` |
-| **4. Exportation** | Converts points into meshes in a standard format | BNSA meshing inside an iterative complexity-reduction loop | `citygml.city.json` (CityJSON v2) |
+| **1. Pre-processing** | Turns a heavy, noisy raw scan into a compact, ordered form | Statistical outlier removal, voxel downsampling, sorting into spatial chunks with a KD tree ([source code](modules/controllers/pre_process/utils.py)) | `1_pre_processing.las`, `1_pre_processing_index.json` |
+| **2. Segmentation** | Classifies structural points chunk by chunk | Iterative RANSAC plane fitting with per-class rules (Z-histogram position, plane orientation, position relative to other planes) ([source code](modules/models/pcd_tools.py)) | `2_pipeline.las` (with `Classification`) |
+| **3. Clustering & Identification** | Groups object points and identifies each group | DBSCAN clustering, multi-view rendering of the original full-resolution points, VLM query with JSON validation and up to 3 retries ([source code](modules/models/post_processing_tools.py)) | `3_post_process.las` (with `Clustering`), a `data.yml` per cluster in `vlm_object_traces/` |
+| **4. Exportation** | Converts points into meshes in a standard format | BNSA meshing inside an iterative complexity-reduction loop ([source code](scripts/citygml_export.py)) | `citygml.city.json` (CityJSON v2) |
 
 Stage 1 is the only stage that loads the full point cloud into memory, and it
 does not render it. Stages 2 to 4 read, preview, modify, and write data in
-chunks, so a multi-gigabyte scan can be processed on a laptop with 8–32 GB of
-RAM.
+chunks, so a multi-gigabyte input scan can be processed on a laptop with 8–32 GB of
+RAM
 
 ### 2.2 Point attributes
 
-Segmentor writes two attributes into the `.las` files it produces, so the input
-scan does not need any special attributes:
+At the end of Segmentor's flow, it writes two attributes into the `.las` files it produces. The first attribute is `Classification` and it can have the following values:
 
 | Classification | Value | Meaning |
 |---|---|---|
@@ -119,30 +112,31 @@ scan does not need any special attributes:
 | `PCB_CLASSIFICATION_VEGETATION` | 11 | VLM class `VEGETATION` |
 | `PCB_CLASSIFICATION_UNKNOWN` | 12 | VLM class `UNKNOWN` (values 7–254 are reserved for object categories) |
 
-`Clustering` is an integer cluster ID per point. `0` means the point belongs to
-no object, `1` is the first object cluster, `2` the second, and so on.
+`Clustering` is the second attribute, and it is a sequential integer ID per identified object. So `1` is the first object cluster (e.g. a red car), `2` the second (e.g. a black bike), and so on.
+
+The exception is `0`, which means the point belongs to no object.
 
 ### 2.3 The pipeline algorithm (setup and process)
+This algorithm is used by the second and third stages of Segmentor. It allows the user to try different parameter values for the RANSAC and DBSCAN algorithms/functions and see how they affect the real data before confirming the intended values for the workflow.
 
-The segmentation stage separates *trying out* parameters from *applying* them:
+It accomplishes that by creating 2 separate pipelines (pipeline: a flow of functions and their data), which are the **Setup Pipeline** and the **Process Pipeline**:
 
-- **Setup pipeline:** you tune each step (for example, ground segmentation
-  with `ransac_iteration=10` and `allowed_angle=10`) on a preview chunk. When
-  you confirm a step, Segmentor records its action name and parameters. Nothing
-  is written yet.
-- **Process pipeline:** Segmentor replays the recorded actions on every chunk
-  of the file and then writes the output.
+- **Setup pipeline:** For testing different parameter values and applying their changes to a temporary data location called **snapshots**, not the main one that will be written to the output file ([source code](modules/models/las_tools/las_snapshot.py)).
+
+- **Process pipeline:** Once the user has decided on the parameter values to continue with, the process pipeline writes the output file and publishes these changes ([source code](modules/models/las_tools/las_pipeline_wrapper.py)).
 
 A confirmed pipeline is saved as `2_pipeline.yml`. You can replay it later
-without the GUI (see [Headless runs](#headless-runs)).
+without the GUI (see [Headless runs](#43-headless-runs)).
 
 ### 2.4 Object identification (Rich Media Tools and VLM)
 
 For each cluster, Segmentor computes the cluster's bounding box. It then loads
 the **original, non-downsampled points with their RGB colors** inside that box,
-because downsampled renders lose the detail a VLM needs. The camera orbits the
+because downsampled renders lose the detail a VLM needs
+([source code](modules/models/cluster_tools.py)). The camera orbits the
 cluster's centroid at a fixed elevation of 35° and takes `N` evenly spaced
-shots, starting at an azimuth of 225°:
+shots, starting at an azimuth of 225°
+([source code](modules/models/rich_media_tools.py)):
 
 $$
 r = \max(\mathbf{b}_{max} - \mathbf{b}_{min}),\quad
@@ -159,13 +153,15 @@ The prompt tells the VLM:
   the context.
 
 If a response is invalid, Segmentor retries up to three times and then drops
-the cluster.
+the cluster ([source code](modules/models/vlm_tools.py)).
 
 ### 2.5 Ball Neighborhood Surface Algorithm (BNSA)
 
 CityGML stores meshes, not points. The meshing methods built into Open3D
 (Alpha Shapes, Ball Pivoting, and Screened Poisson) each failed at least one of
 these requirements:
+
+![bnsa_algorithm](media/bnsa_algorithm.png)
 
 - handle both surfaces and objects,
 - let you control mesh complexity with a single parameter,
@@ -181,16 +177,22 @@ steps until every point is used:
 4. Triangulate the hull.
 5. Continue from the boundary points that have not been used yet.
 
+([source code](modules/models/mesh_tools/ball_neighbourhood_mesh_v2.py))
+
 BNSA meshes can be heavier than needed. Segmentor therefore wraps BNSA in a
 reduction loop: it re-samples the mesh into a new point cloud of at most 25% of
 the input points and meshes it again. You set the number of iterations, for
-example with `--ground-iterations`.
+example with `--ground-iterations`
+([source code](scripts/citygml_export.py)).
 
 ### 2.6 Software architecture (MVC)
 
 The code follows a Model–View–Controller layout. It was designed for four
 goals: **scalability**, **interactivity**, **separation of concerns**, and
 **extensibility**.
+
+![mvc_diagram](media/mvc_diagram.png)
+
 
 ```
 segmentor/
